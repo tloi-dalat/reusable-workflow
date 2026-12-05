@@ -28,21 +28,60 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
+          fetch-depth: 2
           persist-credentials: false
 
       - uses: azure/setup-helm@v5
         with:
           version: ${{ inputs.helm-version }}
 
+      - id: tools
+        uses: actions/cache@v6
+        with:
+          path: ~/.cache/control-plane-lint/bin
+          key: control-plane-lint-${{ runner.os }}-${{ runner.arch }}-kustomize-${{ inputs.kustomize-version }}-kubeconform-${{ inputs.kubeconform-version }}
+
       - name: Install kustomize and kubeconform
+        if: steps.tools.outputs.cache-hit != 'true'
         env:
           KUSTOMIZE_VERSION: ${{ inputs.kustomize-version }}
           KUBECONFORM_VERSION: ${{ inputs.kubeconform-version }}
         run: |
           set -euo pipefail
+          export GOBIN="$HOME/.cache/control-plane-lint/bin"
           go install "sigs.k8s.io/kustomize/kustomize/v5@${KUSTOMIZE_VERSION}"
           go install "github.com/yannh/kubeconform/cmd/kubeconform@${KUBECONFORM_VERSION}"
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Scope
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          echo "$HOME/.cache/control-plane-lint/bin" >> "$GITHUB_PATH"
+          scope="$RUNNER_TEMP/scope"
+          mkdir -p "$scope"
+          mode=full
+          if [[ "$EVENT" == pull_request ]]; then
+            git diff --name-only HEAD^1 HEAD > "$scope/changed"
+            grep -q '^\.github/' "$scope/changed" || mode=changed
+          fi
+          if [[ "$mode" == full ]]; then
+            find clusters -name kustomization.yaml -exec dirname {} \; | sort > "$scope/apps"
+            find clusters -maxdepth 2 -name application-set.yaml | sort > "$scope/appsets"
+          else
+            { grep -E '^clusters/[^/]+/[^/]+/[^/]+/' "$scope/changed" || true; } | cut -d/ -f1-4 | sort -u \
+              | while IFS= read -r dir; do
+                  if [[ -f "$dir/kustomization.yaml" ]]; then echo "$dir"; fi
+                done > "$scope/apps"
+            { grep -E '^clusters/[^/]+/application-set\.yaml$' "$scope/changed" || true; } \
+              | while IFS= read -r f; do
+                  if [[ -f "$f" ]]; then echo "$f"; fi
+                done > "$scope/appsets"
+          fi
+          echo "mode=${mode}" >> "$GITHUB_OUTPUT"
+          echo "Linting $(wc -l < "$scope/apps") app(s) and $(wc -l < "$scope/appsets") application set(s) (${mode})"
+          sed 's/^/  /' "$scope/apps" "$scope/appsets"
 
       - name: No plaintext secrets in values.yaml
         env:
@@ -60,10 +99,12 @@ jobs:
                          | select(.key | test("(PASSWORD|SECRET|TOKEN|_KEY)$"))
                          | select(.value | type == "!!str")
                          | .key' "$f")
-          done < <(find clusters -name values.yaml)
+          done < <(while IFS= read -r dir; do find "$dir" -name values.yaml; done < "$RUNNER_TEMP/scope/apps")
           exit $bad
 
       - name: Build every app
+        env:
+          MODE: ${{ steps.scope.outputs.mode }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/build"
@@ -72,12 +113,24 @@ jobs:
             dir=$(dirname "$k")
             out="$RUNNER_TEMP/build/${dir//\//__}.yaml"
             if ! kustomize build --enable-helm "$dir" > "$out" 2> "$RUNNER_TEMP/err.txt"; then
-              msg=$(grep -m1 -i 'error' "$RUNNER_TEMP/err.txt" || head -n1 "$RUNNER_TEMP/err.txt")
-              printf '%s\t%s\t%s\n' "$dir" "kustomize build" "$msg" >> "$RUNNER_TEMP/failures.tsv"
+              if grep -Fxq "$dir" "$RUNNER_TEMP/scope/apps"; then
+                msg=$(grep -m1 -i 'error' "$RUNNER_TEMP/err.txt" || head -n1 "$RUNNER_TEMP/err.txt")
+                printf '%s\t%s\t%s\n' "$dir" "kustomize build" "$msg" >> "$RUNNER_TEMP/failures.tsv"
+              fi
               rm -f "$out"
             fi
           done < <(find clusters -name kustomization.yaml | sort)
           echo "Built $(find "$RUNNER_TEMP/build" -name '*.yaml' | wc -l) apps"
+          if [[ "$MODE" == changed && -s "$RUNNER_TEMP/scope/apps" ]]; then
+            git worktree add --quiet --detach "$RUNNER_TEMP/base" HEAD^1
+            mkdir -p "$RUNNER_TEMP/base-build"
+            while IFS= read -r dir; do
+              [[ -f "$RUNNER_TEMP/base/$dir/kustomization.yaml" ]] || continue
+              out="$RUNNER_TEMP/base-build/${dir//\//__}.yaml"
+              kustomize build --enable-helm "$RUNNER_TEMP/base/$dir" > "$out" 2> /dev/null || rm -f "$out"
+            done < "$RUNNER_TEMP/scope/apps"
+            echo "Built $(find "$RUNNER_TEMP/base-build" -name '*.yaml' | wc -l) app(s) at the base commit"
+          fi
 
       - name: Schemas from the CRDs we deploy
         env:
@@ -90,35 +143,41 @@ jobs:
           curl -sfL "https://raw.githubusercontent.com/yannh/kubeconform/${KUBECONFORM_VERSION}/scripts/openapi2jsonschema.py" -o "$RUNNER_TEMP/openapi2jsonschema.py"
           shopt -s nullglob
           builds=("$RUNNER_TEMP"/build/*.yaml)
+          crds="$RUNNER_TEMP/crds.yaml"
+          : > "$crds"
           if (( ${#builds[@]} > 0 )); then
-            FILENAME_FORMAT='{fullgroup}-{kind}_{version}' python3 "$RUNNER_TEMP/openapi2jsonschema.py" "${builds[@]}" > /dev/null
+            yq ea 'select(.kind == "CustomResourceDefinition")' "${builds[@]}" > "$crds"
+          fi
+          if [[ -s "$crds" ]]; then
+            FILENAME_FORMAT='{fullgroup}-{kind}_{version}' python3 "$RUNNER_TEMP/openapi2jsonschema.py" "$crds" > /dev/null
           fi
           echo "Generated $(find . -name '*.json' | wc -l) schemas"
 
-      - name: Validate every app
+      - name: Validate changed apps
         env:
           K8S_VERSION: ${{ inputs.kubernetes-version }}
         run: |
           set -euo pipefail
           own="$RUNNER_TEMP/schemas/{{.Group}}-{{.ResourceKind}}_{{.ResourceAPIVersion}}.json"
           catalog='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+          mkdir -p "$RUNNER_TEMP/kubeconform-cache"
           validate() {
             kubeconform -strict -skip CustomResourceDefinition -kubernetes-version "$K8S_VERSION" -output json \
+              -cache "$RUNNER_TEMP/kubeconform-cache" \
               -schema-location default -schema-location "$own" -schema-location "$catalog" "$2" > "$RUNNER_TEMP/result.json" || true
             jq -r --arg dir "$1" '.resources[]? | select(.status == "statusInvalid" or .status == "statusError")
               | [$dir, "\(.kind) \(.name)", (.msg | gsub("[\t\n]"; " "))] | @tsv' "$RUNNER_TEMP/result.json" >> "$RUNNER_TEMP/failures.tsv" \
               || printf '%s\t%s\t%s\n' "$1" "kubeconform" "could not validate the rendered manifests" >> "$RUNNER_TEMP/failures.tsv"
           }
-          shopt -s nullglob
-          for f in "$RUNNER_TEMP"/build/*.yaml; do
-            name=$(basename "$f" .yaml)
-            validate "${name//__//}" "$f"
-          done
-          for f in clusters/*/application-set.yaml; do
+          while IFS= read -r dir; do
+            f="$RUNNER_TEMP/build/${dir//\//__}.yaml"
+            if [[ -f "$f" ]]; then validate "$dir" "$f"; fi
+          done < "$RUNNER_TEMP/scope/apps"
+          while IFS= read -r f; do
             validate "$f" "$f"
-          done
+          done < "$RUNNER_TEMP/scope/appsets"
 
-      - name: Every image exists
+      - name: New images exist
         env:
           IMAGES: >-
             select(.kind != "CustomResourceDefinition" and .kind != "ConfigMap" and .kind != "Secret")
@@ -126,11 +185,14 @@ jobs:
             | select(tag == "!!str" and test("^[^\\s]+$"))
         run: |
           set -euo pipefail
+          export LC_ALL=C
+          images() {
+            if [[ -f "$1" ]]; then yq ea -N "$IMAGES" "$1" | sort -u; fi
+          }
           declare -A checked=()
-          shopt -s nullglob
-          for f in "$RUNNER_TEMP"/build/*.yaml; do
-            name=$(basename "$f" .yaml)
-            dir=${name//__//}
+          while IFS= read -r dir; do
+            name=${dir//\//__}
+            [[ -f "$RUNNER_TEMP/build/${name}.yaml" ]] || continue
             while IFS= read -r img; do
               [[ -z "$img" || "$img" == "null" ]] && continue
               if [[ -z "${checked[$img]:-}" ]]; then
@@ -139,8 +201,8 @@ jobs:
               if [[ "${checked[$img]}" == missing ]]; then
                 printf '%s\t%s\t%s\n' "$dir" "image" "${img} not found or not public" >> "$RUNNER_TEMP/failures.tsv"
               fi
-            done < <(yq ea -N "$IMAGES" "$f" | sort -u)
-          done
+            done < <(comm -23 <(images "$RUNNER_TEMP/build/${name}.yaml") <(images "$RUNNER_TEMP/base-build/${name}.yaml"))
+          done < "$RUNNER_TEMP/scope/apps"
           echo "Checked ${#checked[@]} images"
 
       - name: Report
@@ -149,7 +211,12 @@ jobs:
           set -euo pipefail
           f="$RUNNER_TEMP/failures.tsv"
           if [[ ! -s "$f" ]]; then
-            echo "### Every app builds, validates and has its images" >> "$GITHUB_STEP_SUMMARY"
+            apps=$(cat "$RUNNER_TEMP/scope/apps" "$RUNNER_TEMP/scope/appsets" 2> /dev/null | wc -l)
+            if (( apps == 0 )); then
+              echo "### Nothing to lint" >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "### ${apps} app(s) build, validate and have their images" >> "$GITHUB_STEP_SUMMARY"
+            fi
             exit 0
           fi
           {
