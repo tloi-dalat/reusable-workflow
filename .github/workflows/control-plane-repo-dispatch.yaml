@@ -46,6 +46,7 @@ jobs:
           ACTOR: ${{ github.event.client_payload.actor }}
           SOURCE: ${{ github.event.client_payload.source }}
           SHA: ${{ github.event.client_payload.sha }}
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
           [[ "$APPS"        =~ ^[a-z0-9-]+(,[a-z0-9-]+)*$ ]] || { echo "::error::bad apps: $APPS"; exit 1; }
@@ -71,29 +72,45 @@ jobs:
           }
 
           IFS=',' read -ra apps <<< "$APPS"
-          for app in "${apps[@]}"; do
-            f="clusters/${ENVIRONMENT}/${NAMESPACE}/${app}/values.yaml"
-            [[ -f "$f" ]] || { echo "::error::no such app: $f"; exit 1; }
-            set_image_field "$f" tag "$VERSION"
-            [[ -z "$DIGEST" ]] || set_image_field "$f" digest "$DIGEST"
-            echo "  $f → $VERSION"
-          done
+          update_tags() {
+            for app in "${apps[@]}"; do
+              f="clusters/${ENVIRONMENT}/${NAMESPACE}/${app}/values.yaml"
+              [[ -f "$f" ]] || { echo "::error::no such app: $f"; exit 1; }
+              set_image_field "$f" tag "$VERSION"
+              [[ -z "$DIGEST" ]] || set_image_field "$f" digest "$DIGEST"
+              echo "  $f → $VERSION"
+            done
+          }
 
-          if git diff --quiet; then
-            echo "Already at ${VERSION}; nothing to commit."
-            exit 0
-          fi
-
-          git config user.name  "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "[BOT] ${ENVIRONMENT}/${NAMESPACE}: ${APPS} → ${VERSION}" \
-                     -m "Requested by ${ACTOR} from ${SOURCE}@${SHA}"
-
+          query="mutation(\$input: CreateCommitOnBranchInput!) { createCommitOnBranch(input: \$input) { commit { oid } } }"
           for attempt in 1 2 3 4 5; do
-            if git pull --rebase --quiet origin main && git push origin HEAD:main; then
-              echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+            git fetch --quiet origin main
+            git reset --quiet --hard origin/main
+            update_tags
+
+            if git diff --quiet; then
+              echo "Already at ${VERSION}; nothing to commit."
               exit 0
             fi
-            echo "push attempt ${attempt} failed; retrying"; sleep $((attempt * 3))
+
+            additions=$(git diff --name-only | while read -r f; do
+              jq -n --arg path "$f" --arg contents "$(base64 -w0 "$f")" '{path: $path, contents: $contents}'
+            done | jq -s .)
+
+            if commit=$(jq -n \
+                  --arg query "$query" --arg repo "$GITHUB_REPOSITORY" --arg head "$(git rev-parse HEAD)" \
+                  --arg headline "[BOT] ${ENVIRONMENT}/${NAMESPACE}: ${APPS} → ${VERSION}" \
+                  --arg body "Requested by ${ACTOR} from ${SOURCE}@${SHA}" \
+                  --argjson additions "$additions" \
+                  '{query: $query, variables: {input: {
+                      branch: {repositoryNameWithOwner: $repo, branchName: "main"},
+                      expectedHeadOid: $head,
+                      message: {headline: $headline, body: $body},
+                      fileChanges: {additions: $additions}}}}' \
+                | gh api graphql --input - --jq '.data.createCommitOnBranch.commit.oid // empty') && [[ -n "$commit" ]]; then
+              echo "commit=${commit}" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "commit attempt ${attempt} failed; retrying"; sleep $((attempt * 3))
           done
-          echo "::error::could not push after 5 attempts"; exit 1
+          echo "::error::could not commit after 5 attempts"; exit 1
