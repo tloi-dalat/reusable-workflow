@@ -70,7 +70,7 @@ jobs:
           mode=full
           if [[ "$EVENT" == pull_request ]]; then
             git diff --name-only HEAD^1 HEAD > "$scope/changed"
-            grep -q '^\.github/' "$scope/changed" || mode=changed
+            grep -qE '^(\.github|components)/' "$scope/changed" || mode=changed
           fi
           if [[ "$mode" == full ]]; then
             find clusters -name kustomization.yaml -exec dirname {} \; | sort > "$scope/apps"
