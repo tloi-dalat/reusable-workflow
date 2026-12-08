@@ -115,11 +115,12 @@ jobs:
             while IFS= read -r key; do
               [[ -z "$key" ]] && continue
               if [[ " $ALLOW " == *" $key "* ]]; then continue; fi
-              echo "::error file=${f}::env ${key} looks like a secret but has a literal value — put it in Infisical (envFrom / secretKeyRef)"
+              echo "::error file=${f}::env ${key} looks like a secret but has a literal value"
               bad=1
             done < <(yq '(.env // {}) | to_entries | .[]
                          | select(.key | test("(PASSWORD|SECRET|TOKEN|_KEY)$"))
                          | select(.value | type == "!!str")
+                         | select(.value | test("^\\$\\{[A-Za-z0-9_-]+(\\.[A-Za-z0-9_-]+)*\\}$") | not)
                          | .key' "$f")
           done < <(while IFS= read -r dir; do find "$dir" -name values.yaml; done < "$RUNNER_TEMP/scope/apps")
           exit $bad
