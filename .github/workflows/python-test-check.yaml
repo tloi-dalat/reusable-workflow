@@ -1,0 +1,93 @@
+name: python-test-check
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        type: string
+        default: '3.14'
+      requirements:
+        description: Space-separated requirement files
+        type: string
+        default: requirements.txt
+      setup:
+        description: Commands to run before the tests, one per line
+        type: string
+        default: ''
+      command:
+        description: >-
+          Test command, run with bash -euo pipefail, e.g. "python -m pytest -q" or
+          "python manage.py test --noinput judge"
+        type: string
+        default: python -m pytest -q
+
+jobs:
+  check:
+    name: tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Start test services
+        run: |
+          set -euo pipefail
+          if [[ -f compose.test.yaml ]]; then
+            docker compose -f compose.test.yaml up -d --wait
+          else
+            echo "No compose.test.yaml; no services."
+          fi
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+
+      - name: Install dependencies
+        env:
+          REQUIREMENTS: ${{ inputs.requirements }}
+        run: |
+          set -euo pipefail
+          pip install wheel
+          read -ra files <<< "$REQUIREMENTS"
+          for r in "${files[@]}"; do pip install -r "$r"; done
+
+      - name: Load .env.example
+        run: |
+          set -euo pipefail
+          if [[ ! -f .env.example ]]; then
+            echo "No .env.example; nothing to load."
+            exit 0
+          fi
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            [[ -z "${line// }" || "$line" =~ ^[[:space:]]*# ]] && continue
+            if [[ ! "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*= ]]; then
+              echo "::error file=.env.example::lines must be KEY=value, got '${line%%=*}'"; exit 1
+            fi
+            echo "$line" >> "$GITHUB_ENV"
+          done < .env.example
+
+      - name: Set up
+        if: inputs.setup != ''
+        env:
+          COMMANDS: ${{ inputs.setup }}
+        run: |
+          set -euo pipefail
+          while IFS= read -r cmd; do
+            [[ -z "${cmd// }" ]] && continue
+            echo "::group::${cmd}"
+            bash -euo pipefail -c "$cmd"
+            echo "::endgroup::"
+          done <<< "$COMMANDS"
+
+      - name: Tests
+        env:
+          COMMAND: ${{ inputs.command }}
+        run: bash -euo pipefail -c "$COMMAND"
+
+      - name: Service logs
+        if: failure() && hashFiles('compose.test.yaml') != ''
+        run: docker compose -f compose.test.yaml logs --no-color --tail=200
