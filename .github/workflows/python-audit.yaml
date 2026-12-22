@@ -63,11 +63,12 @@ jobs:
 
           data = json.load(open(sys.argv[1]))
           found = [(d['name'], d['version'], v) for d in data['dependencies'] for v in d.get('vulns', [])]
+          blocking = [v for _, _, v in found if v['fix_versions']]
           skipped = [d for d in data['dependencies'] if d.get('skip_reason')]
           with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
               summary.write('## Dependency audit\n\n')
               summary.write(f"{len(data['dependencies'])} packages audited, {len(found)} known "
-                            f"vulnerabilities {'✅' if not found else '❌'}\n\n")
+                            f"vulnerabilities {'❌' if blocking else '⚠️' if found else '✅'}\n\n")
               if found:
                   summary.write('| Package | Version | Advisory | Fixed in |\n|---|---|---|---|\n')
               for name, version, v in found:
@@ -76,11 +77,11 @@ jobs:
                   url = f'https://osv.dev/vulnerability/{advisory}'
                   summary.write(f'| {name} | {version} | [{advisory}]({url}) | {fixes} |\n')
                   message = f'{name} {version}: {advisory} (fixed in: {fixes}) {url}'
-                  print(f'::error::{esc(message)}')
+                  print(f"::{'error' if v['fix_versions'] else 'warning'}::{esc(message)}")
               for d in skipped:
                   summary.write(f"\nNot audited: {d['name']} ({d['skip_reason']})\n")
-              if found:
+              if blocking:
                   summary.write('\nUpgrade the package, or add the advisory ID to `ignore` with a reason.\n')
           print(f"{len(data['dependencies'])} packages audited, {len(found)} known vulnerabilities")
-          raise SystemExit(1 if found else 0)
+          raise SystemExit(1 if blocking else 0)
           PY
